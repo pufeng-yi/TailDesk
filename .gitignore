@@ -1,0 +1,32 @@
+# Dependencies, generated assets and compiler output
+/node_modules/
+/dist/
+*.tsbuildinfo
+/src-tauri/target/
+/src-tauri/gen/
+/.npm-cache/
+/.browser-temp/
+__pycache__/
+
+# Local settings, test output and release packages
+data/
+evidence/
+releases/
+self-test-*/
+TailDesk*.json
+TailDesk-startup-error.txt
+*.log
+*.jsonl
+*.exe
+*.pdb
+*.zip
+.env*
+*.key
+*.pem
+*.pfx
+*.p12
+.npmrc
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

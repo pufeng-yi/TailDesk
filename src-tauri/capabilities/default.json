@@ -1,0 +1,1 @@
+{"identifier":"main-local","description":"仅本地主窗口基础能力；无 shell、文件系统或通知插件","windows":["main"],"permissions":["core:default"]}
