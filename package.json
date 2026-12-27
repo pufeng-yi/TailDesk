@@ -1,7 +1,7 @@
 {
-  "name": "taildesk-tauri",
+  "name": "tailprobe-tauri",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {"build": "tsc -b && vite build", "preview": "vite preview --host 127.0.0.1", "test:ui": "node tools/verify-ui.mjs"},
   "dependencies": {

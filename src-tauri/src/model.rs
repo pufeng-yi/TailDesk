@@ -1,6 +1,6 @@
 use crate::{
     clients::Clients,
-    network::{CheckState, Device, Identity},
+    network::{CheckState, Device, Identity, LinkMode},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,8 @@ pub struct Fields {
     pub latency: bool,
     pub checked_at: bool,
     pub group: bool,
+    pub link: bool,
+    pub port: bool,
 }
 impl Default for Fields {
     fn default() -> Self {
@@ -50,6 +52,8 @@ impl Default for Fields {
             latency: true,
             checked_at: false,
             group: true,
+            link: true,
+            port: true,
         }
     }
 }
@@ -183,8 +187,13 @@ pub struct DevicePreference {
     pub favorite: bool,
     pub pinned: bool,
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 impl DevicePreference {
+    pub fn effective_port(&self, default_port: u16) -> u16 {
+        self.port.unwrap_or(default_port)
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.alias.chars().count() > 80 || self.group.chars().count() > 32 {
             return Err("备注最多 80 字，分组最多 32 字。".into());
@@ -203,6 +212,9 @@ impl DevicePreference {
             .any(|c| c.is_control())
         {
             return Err("备注或分组包含控制字符。".into());
+        }
+        if matches!(self.port, Some(0)) {
+            return Err("设备自定义端口须为 1–65535 的单个 TCP 端口。".into());
         }
         Ok(())
     }
@@ -226,6 +238,17 @@ impl Default for Configuration {
     }
 }
 impl Configuration {
+    pub fn effective_port(&self, key: &str) -> u16 {
+        self.devices
+            .get(key)
+            .and_then(|p| p.port)
+            .unwrap_or(self.preferences.policy.port)
+    }
+    pub fn effective_policy(&self, key: &str) -> Policy {
+        let mut policy = self.preferences.policy.clone();
+        policy.port = self.effective_port(key);
+        policy
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.version != 2 {
             return Err("不支持的配置版本。".into());
@@ -313,11 +336,18 @@ pub struct DeviceView {
     pub key: String,
     pub identity_token: String,
     pub name: String,
+    pub dns_name: Option<String>,
+    pub tags: Vec<String>,
     pub os: String,
     pub ip: Option<String>,
     pub online: bool,
     pub own: bool,
     pub authorized: bool,
+    pub link_mode: LinkMode,
+    pub link_label: String,
+    pub relay: Option<String>,
+    pub last_seen: Option<String>,
+    pub effective_port: u16,
     pub state: CheckState,
     pub state_label: String,
     pub elapsed_ms: u64,
@@ -329,15 +359,23 @@ impl DeviceView {
     pub fn from_device(d: &Device, c: &Configuration, authorized: bool) -> Self {
         let key = device_key(&d.identity);
         let p = c.devices.get(&key).cloned().unwrap_or_default();
+        let effective_port = p.effective_port(c.preferences.policy.port);
         Self {
             key,
             identity_token: identity_token(&d.identity),
             name: d.name.clone(),
+            dns_name: d.dns_name.clone(),
+            tags: d.identity.tags.clone(),
             os: d.os.clone(),
             ip: d.identity.ip.map(|p| p.to_string()),
             online: d.online,
             own: d.identity.own,
             authorized,
+            link_mode: d.link_mode,
+            link_label: d.link_mode.label(d.relay.as_deref()),
+            relay: d.relay.clone(),
+            last_seen: d.last_seen.clone(),
+            effective_port,
             state: d.check.state.clone(),
             state_label: d.check.state.label().into(),
             elapsed_ms: d.check.elapsed.as_millis() as u64,

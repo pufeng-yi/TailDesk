@@ -1,4 +1,4 @@
-// 复用 1.0.1 的签名发现、文件指纹锁与隐藏子进程，运行参数仍由 Rust 固定约束。
+// 签名发现、文件指纹锁与隐藏子进程，运行参数由 Rust 固定约束。
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::windows::{
@@ -316,6 +316,10 @@ pub fn read_status(client: &Client, stop: &AtomicBool) -> Result<crate::network:
     crate::network::parse_status(&command_output(cmd, stop, Duration::from_secs(8))?)
 }
 
+pub fn format_endpoint(ip: std::net::IpAddr, port: u16) -> String {
+    std::net::SocketAddr::new(ip, port).to_string()
+}
+
 pub fn launch(
     client: &Client,
     ip: std::net::IpAddr,
@@ -330,7 +334,7 @@ pub fn launch(
     Command::new(&client.path)
         .creation_flags(NO_WINDOW)
         .arg(mode.flag())
-        .arg(std::net::SocketAddr::new(ip, port).to_string())
+        .arg(format_endpoint(ip, port))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -399,9 +403,9 @@ pub fn verify_official(client: &Client, kind: &str, stop: &AtomicBool) -> bool {
         return false;
     };
     let mut command = powershell(
-        r#"$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:TAILDESK_CLIENT; $p=(Get-Item -LiteralPath $env:TAILDESK_CLIENT).VersionInfo.ProductName; @{Valid=($s.Status -eq 'Valid');Subject=$s.SignerCertificate.Subject;Product=$p} | ConvertTo-Json -Compress"#,
+        r#"$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:TAILPROBE_CLIENT; $p=(Get-Item -LiteralPath $env:TAILPROBE_CLIENT).VersionInfo.ProductName; @{Valid=($s.Status -eq 'Valid');Subject=$s.SignerCertificate.Subject;Product=$p} | ConvertTo-Json -Compress"#,
     );
-    command.env("TAILDESK_CLIENT", &client.path);
+    command.env("TAILPROBE_CLIENT", &client.path);
     let Ok(bytes) = command_output(command, stop, Duration::from_secs(10)) else {
         return false;
     };

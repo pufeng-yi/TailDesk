@@ -111,14 +111,14 @@ impl Store {
         let directory = self.path.parent().ok_or("配置目录无效。")?.join("exports");
         let temp = write_temp(&directory, data.as_bytes())?;
         let stamp = now_ms();
-        let mut path = directory.join(format!("TailDesk-preferences-{stamp}.json"));
+        let mut path = directory.join(format!("TailProbe-preferences-{stamp}.json"));
         let mut index = 0_u64;
         loop {
             match move_new(&temp, &path) {
                 Ok(()) => return Ok((path.to_string_lossy().into_owned(), data)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     index += 1;
-                    path = directory.join(format!("TailDesk-preferences-{stamp}-{index}.json"));
+                    path = directory.join(format!("TailProbe-preferences-{stamp}-{index}.json"));
                 }
                 Err(_) => return Err("无法导出偏好，已有导出文件保持不变。".into()),
             }
@@ -211,7 +211,7 @@ pub fn legacy_candidate(exe_dir: &Path) -> Option<PathBuf> {
     if regular(&adjacent) {
         return Some(adjacent);
     }
-    // 只兼容 TailDesk/{tauri-2/}releases/<当前版本>，不遍历上级目录。
+    // 只兼容 TailProbe/TailDesk/{tauri-2/}releases/<当前版本>，不遍历上级目录。
     let releases = exe_dir.parent()?;
     if exe_dir.file_name()? != env!("CARGO_PKG_VERSION")
         || !releases.file_name()?.eq_ignore_ascii_case("releases")
@@ -222,7 +222,10 @@ pub fn legacy_candidate(exe_dir: &Path) -> Option<PathBuf> {
     if project.file_name()?.eq_ignore_ascii_case("tauri-2") {
         project = project.parent()?;
     }
-    if !project.file_name()?.eq_ignore_ascii_case("TailDesk") {
+    let project_name = project.file_name()?;
+    if !project_name.eq_ignore_ascii_case("TailProbe")
+        && !project_name.eq_ignore_ascii_case("TailDesk")
+    {
         return None;
     }
     let path = project.join("dist").join(LEGACY_FILE);

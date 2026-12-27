@@ -1,9 +1,9 @@
 [package]
-name = "taildesk-tauri"
-version = "2.0.0"
+name = "tailprobe-tauri"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.91"
-default-run = "TailDesk"
+default-run = "TailProbe"
 license = "MIT"
 
 [features]
@@ -11,11 +11,11 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [lib]
-name = "taildesk_tauri"
+name = "tailprobe_tauri"
 path = "src/lib.rs"
 
 [[bin]]
-name = "TailDesk"
+name = "TailProbe"
 path = "src/main.rs"
 
 [[bin]]

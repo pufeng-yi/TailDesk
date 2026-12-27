@@ -1,6 +1,6 @@
 import {chromium} from 'playwright';
 import {createServer} from 'node:http';
-import {readFile,mkdir,writeFile,stat} from 'node:fs/promises';
+import {readFile,mkdir,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
@@ -21,34 +21,50 @@ async function prepare(context){await context.route('**/*',async route=>{const u
 try{
  browser=await chromium.launch({channel:'msedge',headless:true,args:['--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--disable-sync','--disable-extensions','--disable-features=Translate'],env:{...process.env,TEMP:temp,TMP:temp}});
  const context=await browser.newContext({viewport:{width:1120,height:860},colorScheme:'light',acceptDownloads:false});const page=await prepare(context);
+ // 确认首屏展示链路状态（直连/中继/空闲）与非默认端口标记
+ const initialText=await page.locator('.workspace').textContent();
+ assert.ok(initialText.includes('直连 (P2P)')&&initialText.includes('中继 (DERP: SIN)')&&initialText.includes('空闲 / 待建连')&&initialText.includes(':21119'),'missing link or custom port badges');
+ results.push({name:'link-and-custom-port-badges',passed:true});
  await screenshot(page,'01-clean-list');
  await click(page,'[data-testid="settings-toggle"]');await click(page,'[data-testid="preset-soft"]');await waitSaved(page);await page.waitForFunction(()=>document.querySelector('.app-shell')?.classList.contains('cards'));
  await screenshot(page,'02-soft-cards');
  await click(page,'[data-testid="preset-compact"]');await waitSaved(page);await page.waitForFunction(()=>document.documentElement.dataset.theme==='dark');
  await click(page,'[data-testid="settings-toggle"]');await screenshot(page,'03-dark-compact');
  await click(page,'[data-testid="settings-toggle"]');await click(page,'[data-testid="preset-clean"]');await waitSaved(page);await screenshot(page,'04-appearance-settings');
- await click(page,'.workspace .favorite');await page.waitForFunction(()=>!window.__TAIL_DESK_PREVIEW__.state().devices[0].preference.favorite);
- await click(page,'[data-testid="tab-devices"]');await setInput(page,'[aria-label="设备备注"]','办公主机 · 自定义备注');await setInput(page,'[aria-label="设备分组"]','工作');await click(page,'[data-testid="save-device"]');await page.waitForFunction(()=>window.__TAIL_DESK_PREVIEW__.state().devices[0].preference.alias==='办公主机 · 自定义备注');assert.equal(await page.evaluate(()=>window.__TAIL_DESK_PREVIEW__.state().devices[0].preference.favorite),false);results.push({name:'device-editor-preserves-latest-favorite',passed:true});
+ await click(page,'.workspace .favorite');await page.waitForFunction(()=>!window.__TAIL_PROBE_PREVIEW__.state().devices[0].preference.favorite);
+ await click(page,'[data-testid="tab-devices"]');
+ // 验证只读节点摘要、快捷复制与设备自定义端口编辑/校验
+ const summaryText=await page.locator('[data-testid="node-summary"]').textContent();
+ assert.ok(summaryText.includes('workstation.test.ts.net')&&summaryText.includes('TCP 21119'),'node summary missing expected fields');
+ await click(page,'[data-testid="copy-endpoint"]');
+ await page.waitForFunction(()=>document.querySelector('[role="status"]')?.textContent.includes('100.90.0.20:21119'));
+ await setInput(page,'[aria-label="设备自定义端口"]',0);await click(page,'[data-testid="save-device"]');
+ await page.waitForFunction(()=>document.querySelector('[role="status"]')?.textContent.includes('1–65535'));
+ await setInput(page,'[aria-label="设备备注"]','办公主机 · 自定义备注');await setInput(page,'[aria-label="设备分组"]','工作');await setInput(page,'[aria-label="设备自定义端口"]',22119);await click(page,'[data-testid="save-device"]');await page.waitForFunction(()=>window.__TAIL_PROBE_PREVIEW__.state().devices[0].preference.alias==='办公主机 · 自定义备注'&&window.__TAIL_PROBE_PREVIEW__.state().devices[0].effectivePort===22119);assert.equal(await page.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.state().devices[0].preference.favorite),false);results.push({name:'device-editor-custom-port-summary-and-copy',passed:true});
  await screenshot(page,'05-device-settings');
+ // 验证单设备立即检测按钮
+ await click(page,'[aria-label="立即检测 家中 Mac"]');
+ await page.waitForFunction(()=>window.__TAIL_PROBE_PREVIEW__.state().devices[1].state==='Reachable');
+ results.push({name:'single-device-probe-button',passed:true});
  await click(page,'[data-testid="tab-general"]');await click(page,'.config-actions button:first-child');await page.waitForFunction(()=>document.querySelector('[aria-label="配置 JSON"]').value.includes('preferences'));
- const exported=await page.evaluate(()=>JSON.parse(document.querySelector('[aria-label="配置 JSON"]').value));assert.deepEqual(Object.keys(exported).sort(),['devices','preferences','version']);
- exported.devices['v2:'+'1'.repeat(64)].alias='导入后的设备备注';await setInput(page,'[aria-label="配置 JSON"]',JSON.stringify(exported));await click(page,'.config-actions button:nth-child(2)');await page.waitForFunction(()=>window.__TAIL_DESK_PREVIEW__.state().devices[0].preference.alias==='导入后的设备备注');await click(page,'[data-testid="tab-devices"]');assert.equal(await page.locator('[aria-label="设备备注"]').inputValue(),'导入后的设备备注');results.push({name:'config-import-updates-open-editor',passed:true});
- await click(page,'[data-testid="tab-connection"]');await setInput(page,'[aria-label="RustDesk 直接访问端口"]',0);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>document.querySelector('[role="status"]')?.textContent.includes('端口须为'));assert.equal(await page.evaluate(()=>window.__TAIL_DESK_PREVIEW__.state().preferences.policy.port),21118);assert.equal(await page.locator('.app-shell').getAttribute('data-saving'),'false');await click(page,'.editor-actions button:nth-child(2)');
- await click(page,'[data-testid="tab-appearance"]');await setInput(page,'[aria-label="自定义强调色"]','#');await page.waitForFunction(()=>document.querySelector('[role="status"]')?.textContent.includes('强调色须为'));await click(page,'[data-testid="tab-connection"]');await setInput(page,'[aria-label="RustDesk 直接访问端口"]',23118);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>document.querySelector('.app-shell')?.getAttribute('aria-busy')==='false');assert.equal(await page.evaluate(()=>window.__TAIL_DESK_PREVIEW__.state().preferences.policy.port),21118);await click(page,'.editor-actions button:nth-child(2)');await click(page,'[data-testid="tab-appearance"]');await setInput(page,'[aria-label="自定义强调色"]','#2563eb');await waitSaved(page);assert.equal(await page.evaluate(()=>window.__TAIL_DESK_PREVIEW__.state().preferences.policy.port),21118);
- await click(page,'[data-testid="tab-connection"]');await setInput(page,'[aria-label="RustDesk 直接访问端口"]',23118);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>window.__TAIL_DESK_PREVIEW__.state().preferences.policy.port===23118);await setInput(page,'[aria-label="RustDesk 直接访问端口"]',21118);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>window.__TAIL_DESK_PREVIEW__.state().preferences.policy.port===21118);results.push({name:'policy-explicit-apply-invalid-input-and-cancel-isolation',passed:true});
- await click(page,'[data-testid="reset-defaults"]');await click(page,'.inline-confirm.important button');await page.waitForFunction(()=>window.__TAIL_DESK_PREVIEW__.state().devices[0].preference.alias==='');results.push({name:'restore-defaults-inline-confirmation',passed:true});
- await click(page,'[data-testid="settings-toggle"]');await click(page,'[data-testid="ready-filter"]');await waitSaved(page);await page.waitForFunction(()=>document.querySelectorAll('.workspace .device').length===1);results.push({name:'ready-only-filter',visibleDevices:1});
- await page.evaluate(()=>window.__TAIL_DESK_PREVIEW__.scenario('offline'));await page.waitForFunction(()=>document.querySelector('.empty-state'));await verifyBounds(page,'all-offline-with-ready-filter');
- await page.evaluate(()=>window.__TAIL_DESK_PREVIEW__.scenario('empty'));await page.waitForFunction(()=>document.querySelector('.empty-state h2')?.textContent.includes('暂时没有'));await screenshot(page,'06-empty-state');
+ const exported=await page.evaluate(()=>JSON.parse(document.querySelector('[aria-label="配置 JSON"]').value));assert.deepEqual(Object.keys(exported).sort(),['devices','preferences','version']);assert.equal(exported.devices['v2:'+'1'.repeat(64)].port,22119);
+ exported.devices['v2:'+'1'.repeat(64)].alias='导入后的设备备注';await setInput(page,'[aria-label="配置 JSON"]',JSON.stringify(exported));await click(page,'.config-actions button:nth-child(2)');await page.waitForFunction(()=>window.__TAIL_PROBE_PREVIEW__.state().devices[0].preference.alias==='导入后的设备备注');await click(page,'[data-testid="tab-devices"]');assert.equal(await page.locator('[aria-label="设备备注"]').inputValue(),'导入后的设备备注');results.push({name:'config-import-updates-open-editor',passed:true});
+ await click(page,'[data-testid="tab-connection"]');await setInput(page,'[aria-label="RustDesk 直接访问端口"]',0);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>document.querySelector('[role="status"]')?.textContent.includes('端口须为'));assert.equal(await page.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.state().preferences.policy.port),21118);assert.equal(await page.locator('.app-shell').getAttribute('data-saving'),'false');await click(page,'.editor-actions button:nth-child(2)');
+ await click(page,'[data-testid="tab-appearance"]');await setInput(page,'[aria-label="自定义强调色"]','#');await page.waitForFunction(()=>document.querySelector('[role="status"]')?.textContent.includes('强调色须为'));await click(page,'[data-testid="tab-connection"]');await setInput(page,'[aria-label="RustDesk 直接访问端口"]',23118);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>document.querySelector('.app-shell')?.getAttribute('aria-busy')==='false');assert.equal(await page.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.state().preferences.policy.port),21118);await click(page,'.editor-actions button:nth-child(2)');await click(page,'[data-testid="tab-appearance"]');await setInput(page,'[aria-label="自定义强调色"]','#2563eb');await waitSaved(page);assert.equal(await page.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.state().preferences.policy.port),21118);
+ await click(page,'[data-testid="tab-connection"]');await setInput(page,'[aria-label="RustDesk 直接访问端口"]',23118);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>window.__TAIL_PROBE_PREVIEW__.state().preferences.policy.port===23118);await setInput(page,'[aria-label="RustDesk 直接访问端口"]',21118);await click(page,'[data-testid="apply-policy"]');await page.waitForFunction(()=>window.__TAIL_PROBE_PREVIEW__.state().preferences.policy.port===21118);results.push({name:'policy-explicit-apply-invalid-input-and-cancel-isolation',passed:true});
+ await click(page,'[data-testid="reset-defaults"]');await click(page,'.inline-confirm.important button');await page.waitForFunction(()=>window.__TAIL_PROBE_PREVIEW__.state().devices[0].preference.alias===''&&window.__TAIL_PROBE_PREVIEW__.state().devices[0].effectivePort===21118);results.push({name:'restore-defaults-inline-confirmation',passed:true});
+ await click(page,'[data-testid="settings-toggle"]');await click(page,'[data-testid="ready-filter"]');await waitSaved(page);await page.waitForFunction(()=>document.querySelectorAll('.workspace .device').length===2);results.push({name:'ready-only-filter',visibleDevices:2});
+ await page.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.scenario('offline'));await page.waitForFunction(()=>document.querySelector('.empty-state'));await verifyBounds(page,'all-offline-with-ready-filter');
+ await page.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.scenario('empty'));await page.waitForFunction(()=>document.querySelector('.empty-state h2')?.textContent.includes('暂时没有'));await screenshot(page,'06-empty-state');
  const narrowContext=await browser.newContext({viewport:{width:420,height:950},deviceScaleFactor:2,colorScheme:'light',acceptDownloads:false});const narrow=await prepare(narrowContext);
- await narrow.evaluate(()=>window.__TAIL_DESK_PREVIEW__.scenario('long'));await narrow.waitForFunction(()=>document.querySelector('.device-title')?.textContent.includes('跨区域'));
+ await narrow.evaluate(()=>window.__TAIL_PROBE_PREVIEW__.scenario('long'));await narrow.waitForFunction(()=>document.querySelector('.device-title')?.textContent.includes('跨区域'));
  await click(narrow,'[data-testid="settings-toggle"]');await setInput(narrow,'[aria-label="字号"]',20);await waitSaved(narrow);await screenshot(narrow,'07-narrow-high-dpi');
  await click(narrow,'[data-testid="tab-general"]');await screenshot(narrow,'08-narrow-general');
  console.log(JSON.stringify({diagnostic:{errors,dialogs,blocked}}));
  await writeFile(path.join(root,'evidence','frontend-diagnostic.json'),JSON.stringify({errors,dialogs,blocked},null,2));
  assert.equal(errors.length,0,errors.join('\n'));assert.equal(dialogs.length,0);
  // 外部请求始终拦截。若本机软件向浏览器注入脚本，可显式允许其来源出现在诊断报告中。
- const expectedOrigin=process.env.TAILDESK_EXPECT_BLOCKED_ORIGIN;
+ const expectedOrigin=process.env.TAILPROBE_EXPECT_BLOCKED_ORIGIN;
  assert.ok(blocked.every(origin=>origin===expectedOrigin),'unexpected external resource origin');
  const report={renderer:'installed Edge in headless mode, isolated temporary profile',actualProductionReactBuild:true,mode:'mock devices only',osMouseKeyboardClipboardActions:0,desktopScreenshots:0,nativeTauriLaunched:false,realClientsLaunched:false,externalRequestsAllowed:0,blockedInjectedScriptOrigins:[...new Set(blocked)],blockedRequestCount:blocked.length,browserDialogs:dialogs,pageErrors:errors,checks:results,previews:8};
  await writeFile(path.join(root,'evidence','frontend-verification.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));

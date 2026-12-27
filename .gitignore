@@ -13,6 +13,8 @@ data/
 evidence/
 releases/
 self-test-*/
+TailProbe*.json
+TailProbe-startup-error.txt
 TailDesk*.json
 TailDesk-startup-error.txt
 *.log

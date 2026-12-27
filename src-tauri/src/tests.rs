@@ -292,6 +292,7 @@ fn edits_survive_restart_and_stale_revisions_cannot_clobber_them() {
         favorite: true,
         pinned: true,
         hidden: true,
+        port: None,
     };
     let edited = backend
         .save_device(key.clone(), device.clone(), initial.config_revision)
@@ -356,7 +357,7 @@ fn corrupt_original_is_preserved_across_recovery_and_restart() {
 
 fn fixture_client(dir: &Path, file_name: &str) -> Client {
     let path = dir.join(file_name);
-    let bytes = b"TailDesk test data only - not an executable";
+    let bytes = b"TailProbe test data only - not an executable";
     fs::write(&path, bytes).unwrap();
     Client {
         path,
@@ -1138,7 +1139,7 @@ mod fixture_process {
             unsafe { GetConsoleWindow().is_null() },
             "测试进程必须隐藏运行"
         );
-        let source = PathBuf::from(std::env::var_os("TAILDESK_TEST_FIXTURE").unwrap());
+        let source = PathBuf::from(std::env::var_os("TAILPROBE_TEST_FIXTURE").unwrap());
         assert_eq!(source.file_name().unwrap(), "fixture-client.exe");
         let dir = test_dir();
         let exe = dir.join("fixture-client.exe");
@@ -1146,7 +1147,7 @@ mod fixture_process {
         let client = clients::trust_selected(exe).unwrap();
         assert_eq!(
             client.sha256,
-            std::env::var("TAILDESK_TEST_SHA256").unwrap()
+            std::env::var("TAILPROBE_TEST_SHA256").unwrap()
         );
         (dir, client)
     }
@@ -1284,4 +1285,311 @@ fn default_scheduler_runs_two_thirty_second_intervals() {
         println!("定时预检实际间隔 {elapsed:?}");
         assert!((Duration::from_secs(30)..Duration::from_secs(37)).contains(&elapsed));
     }
+}
+
+#[test]
+fn per_device_custom_port_overrides_global_policy_and_formats_ipv4_ipv6() {
+    use crate::clients::format_endpoint;
+    assert_eq!(
+        format_endpoint("100.64.1.10".parse().unwrap(), 21118),
+        "100.64.1.10:21118"
+    );
+    assert_eq!(
+        format_endpoint("100.64.1.10".parse().unwrap(), 21119),
+        "100.64.1.10:21119"
+    );
+    assert_eq!(
+        format_endpoint("fd7a:115c:a1e0::1".parse().unwrap(), 21118),
+        "[fd7a:115c:a1e0::1]:21118"
+    );
+    assert_eq!(
+        format_endpoint("fd7a:115c:a1e0::1".parse().unwrap(), 31023),
+        "[fd7a:115c:a1e0::1]:31023"
+    );
+    assert!(
+        DevicePreference {
+            port: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        DevicePreference {
+            port: Some(1),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        DevicePreference {
+            port: Some(65535),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+
+    // 兼容旧版 v2.0.0 配置（不含 device.port 与 fields.link / fields.port）
+    let v2_json = json!({
+        "version": 2,
+        "preferences": {
+            "fields": {"ip": true, "os": true, "latency": true, "checkedAt": false, "group": true}
+        },
+        "devices": {
+            (format!("v2:{}", "1".repeat(64))): {"alias": "旧设备", "group": "常用"}
+        }
+    });
+    let transfer: TransferConfiguration = serde_json::from_value(v2_json).unwrap();
+    transfer.validate().unwrap();
+    assert!(transfer.preferences.fields.link);
+    assert!(transfer.preferences.fields.port);
+    assert_eq!(
+        transfer.devices[&format!("v2:{}", "1".repeat(64))].port,
+        None
+    );
+
+    let fake = Fake::new(&status_json(2));
+    let backend = ready(&fake);
+    let initial = backend.view();
+    assert_eq!(initial.devices[0].effective_port, 21118);
+    assert_eq!(initial.devices[1].effective_port, 21118);
+    let key0 = initial.devices[0].key.clone();
+    backend
+        .save_device(
+            key0.clone(),
+            DevicePreference {
+                port: Some(21119),
+                ..Default::default()
+            },
+            initial.config_revision,
+        )
+        .unwrap();
+    let updated = round(&backend, 2);
+    assert_eq!(updated.devices[0].effective_port, 21119);
+    assert_eq!(updated.devices[1].effective_port, 21118);
+
+    // 确认单设备连接（远控与文件传输）均使用设备自定义端口
+    for mode in [ConnectionMode::Remote, ConnectionMode::Files] {
+        assert!(!connect(&backend, mode).error);
+    }
+    let launches = fake.launches.lock().unwrap();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(launches[0].1.port, 21119);
+    assert_eq!(launches[1].1.port, 21119);
+
+    // 清空自定义端口后回退全局默认端口
+    let current = backend.view();
+    backend
+        .save_device(
+            key0,
+            DevicePreference {
+                port: None,
+                ..Default::default()
+            },
+            current.config_revision,
+        )
+        .unwrap();
+    let fallback = round(&backend, 3);
+    assert_eq!(fallback.devices[0].effective_port, 21118);
+}
+
+#[test]
+fn tailscale_link_state_strictly_distinguishes_direct_relay_idle_and_offline() {
+    use crate::network::LinkMode;
+    let raw = json!({
+        "BackendState": "Running",
+        "Self": {"ID": "local", "UserID": 7, "TailscaleIPs": ["100.64.0.1"]},
+        "CurrentTailnet": {"Name": "lab", "StableID": "net-A", "MagicDNSSuffix": "test.ts.net"},
+        "Peer": {
+            "peer-direct": {
+                "ID": "n-direct", "PublicKey": format!("nodekey:{:064x}", 1), "UserID": 7,
+                "Online": true, "Active": true, "CurAddr": "100.64.9.1:41641", "Relay": "sin",
+                "DNSName": "direct-pc.test.ts.net.", "HostName": "direct-pc", "OS": "windows",
+                "TailscaleIPs": ["100.64.1.1"], "LastSeen": "0001-01-01T00:00:00Z"
+            },
+            "peer-relay": {
+                "ID": "n-relay", "PublicKey": format!("nodekey:{:064x}", 2), "UserID": 7,
+                "Online": true, "Active": true, "CurAddr": "", "Relay": "hkg",
+                "DNSName": "relay-mac.test.ts.net.", "HostName": "relay-mac", "OS": "macOS",
+                "TailscaleIPs": ["100.64.1.2"]
+            },
+            "peer-idle": {
+                "ID": "n-idle", "PublicKey": format!("nodekey:{:064x}", 3), "UserID": 7,
+                "Online": true, "Active": false, "CurAddr": "", "Relay": "tok",
+                "DNSName": "idle-box.test.ts.net.", "HostName": "idle-box", "OS": "linux",
+                "TailscaleIPs": ["100.64.1.3"], "Tags": ["tag:lab"]
+            },
+            "peer-offline": {
+                "ID": "n-offline", "PublicKey": format!("nodekey:{:064x}", 4), "UserID": 7,
+                "Online": false, "Active": false, "CurAddr": "", "Relay": "sin",
+                "DNSName": "off-box.test.ts.net.", "HostName": "off-box", "OS": "linux",
+                "TailscaleIPs": ["100.64.1.4"], "LastSeen": "2026-12-27T10:15:00Z"
+            }
+        }
+    });
+    let snap = parse(&raw);
+    let by_id = |id: &str| snap.devices.iter().find(|d| d.identity.id == id).unwrap();
+    let direct = by_id("n-direct");
+    assert_eq!(direct.link_mode, LinkMode::Direct);
+    assert_eq!(direct.link_mode.label(direct.relay.as_deref()), "直连 (P2P)");
+    assert_eq!(direct.dns_name.as_deref(), Some("direct-pc.test.ts.net"));
+    assert_eq!(direct.last_seen, None);
+
+    let relay = by_id("n-relay");
+    assert_eq!(relay.link_mode, LinkMode::Relay);
+    assert_eq!(relay.relay.as_deref(), Some("HKG"));
+    assert_eq!(
+        relay.link_mode.label(relay.relay.as_deref()),
+        "中继 (DERP: HKG)"
+    );
+
+    let idle = by_id("n-idle");
+    assert_eq!(idle.link_mode, LinkMode::Idle);
+    assert_eq!(idle.relay, None);
+    assert_eq!(idle.link_mode.label(idle.relay.as_deref()), "空闲 / 待建连");
+    assert_eq!(idle.identity.tags, vec!["tag:lab".to_string()]);
+
+    let offline = by_id("n-offline");
+    assert_eq!(offline.link_mode, LinkMode::Offline);
+    assert_eq!(offline.last_seen.as_deref(), Some("2026-12-27T10:15:00Z"));
+}
+
+#[test]
+fn single_device_probe_checks_only_target_and_enforces_guards() {
+    let mut raw = status_json(3);
+    raw["Peer"]["peer-3"]["UserID"] = json!(99); // 未授权共享节点
+    let fake = Fake::new(&raw);
+    let backend = ready(&fake);
+    let initial = backend.view();
+    assert_eq!(fake.probe_count(), 2);
+
+    // 给设备 0 设置自定义端口
+    let dev0 = &initial.devices[0];
+    backend
+        .save_device(
+            dev0.key.clone(),
+            DevicePreference {
+                port: Some(22118),
+                ..Default::default()
+            },
+            initial.config_revision,
+        )
+        .unwrap();
+    let after_save = round(&backend, 2);
+    let before = fake.probe_count();
+
+    // 共享未授权节点被拒绝单设备检测
+    let shared = after_save.devices.iter().find(|d| !d.own).unwrap();
+    assert!(
+        backend
+            .probe_device(&shared.key, &shared.identity_token)
+            .is_err()
+    );
+    // 过期的 identity_token 被拒绝
+    assert!(
+        backend
+            .probe_device(&after_save.devices[0].key, "wrong-token")
+            .is_err()
+    );
+
+    // 单设备检测只探测目标设备并使用其自定义端口，不触发全量检测
+    *fake.result.lock().unwrap() = (CheckState::Refused, Duration::ZERO);
+    backend
+        .probe_device(
+            &after_save.devices[0].key,
+            &after_save.devices[0].identity_token,
+        )
+        .unwrap();
+    wait_for(|| !backend.view().busy);
+    let after_probe = backend.view();
+    assert_eq!(fake.probe_count(), before + 1);
+    assert_eq!(fake.probes.lock().unwrap().last().unwrap().1.port, 22118);
+    assert_eq!(after_probe.devices[0].state, CheckState::Refused);
+    assert_eq!(after_probe.devices[1].state, CheckState::Reachable);
+}
+
+#[test]
+fn tray_quick_menu_orders_caps_formats_and_handles_empty() {
+    use crate::desktop::{MAX_TRAY_QUICK_DEVICES, tray_quick_items};
+    let fake = Fake::new(&status_json(11));
+    let backend = ready(&fake);
+    let mut view = backend.view();
+    assert!(tray_quick_items(&view).is_empty());
+
+    // 标记 10 台在线设备为收藏，其中 2 台置顶，1 台隐藏，1 台自定义端口
+    for (idx, d) in view.devices.iter_mut().enumerate() {
+        if idx < 10 {
+            d.preference.favorite = true;
+        }
+        if idx == 5 || idx == 8 {
+            d.preference.pinned = true;
+        }
+        if idx == 9 {
+            d.preference.hidden = true;
+        }
+        if idx == 5 {
+            d.preference.alias = "A-常用主控".into();
+            d.preference.port = Some(21119);
+            d.effective_port = 21119;
+        }
+        if idx == 8 {
+            d.authorized = false;
+        }
+    }
+    let items = tray_quick_items(&view);
+    assert_eq!(items.len(), MAX_TRAY_QUICK_DEVICES);
+    assert!(items[0].label.contains("A-常用主控"));
+    assert!(items[0].label.contains("可达"));
+    assert!(items[0].label.contains(":21119"));
+    assert!(items[0].enabled);
+    assert_eq!(items[1].key, view.devices[8].key);
+    assert!(!items[1].enabled);
+    assert!(items.iter().all(|item| item.key != view.devices[9].key));
+}
+
+#[test]
+fn startup_migration_writes_tailprobe_and_cleans_legacy_entries() {
+    use winreg::{
+        RegKey,
+        enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE},
+    };
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let subkey = format!(
+        "Software\\TailProbeTest-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&self.0);
+        }
+    }
+    let _guard = Guard(subkey.clone());
+    let (key, _) = hkcu.create_subkey_with_flags(&subkey, KEY_WRITE).unwrap();
+    key.set_value("TailDeskTauri2", &"\"TailDesk.exe\" --background")
+        .unwrap();
+    key.set_value("TailDesk", &"\"TailDesk.exe\" --background")
+        .unwrap();
+
+    let exe = Path::new("TailProbe.exe");
+    assert!(crate::startup::set_in(&hkcu, &subkey, true, false, exe).is_err());
+    crate::startup::set_in(&hkcu, &subkey, true, true, exe).unwrap();
+    assert!(crate::startup::enabled_in(&hkcu, &subkey));
+    let read_key = hkcu.open_subkey_with_flags(&subkey, KEY_READ).unwrap();
+    assert!(read_key.get_value::<String, _>("TailProbe").is_ok());
+    assert!(read_key.get_value::<String, _>("TailDeskTauri2").is_err());
+    assert!(read_key.get_value::<String, _>("TailDesk").is_err());
+
+    // 关闭时也清理残留旧项
+    key.set_value("TailDeskTauri2", &"\"TailDesk.exe\" --background")
+        .unwrap();
+    crate::startup::set_in(&hkcu, &subkey, false, true, exe).unwrap();
+    assert!(!crate::startup::enabled_in(&hkcu, &subkey));
+    assert!(read_key.get_value::<String, _>("TailProbe").is_err());
+    assert!(read_key.get_value::<String, _>("TailDeskTauri2").is_err());
 }

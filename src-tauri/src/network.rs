@@ -1,4 +1,4 @@
-// 复用 TailDesk 1.0.1 的保守节点解析与身份核对；旧版源码保持不变。
+// 保守节点解析、只读链路态提取与身份核对。
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +23,10 @@ pub struct RawPeer {
     #[serde(rename = "TailscaleIPs")]
     pub tailscale_ips: Vec<IpAddr>,
     pub online: bool,
+    pub active: bool,
+    pub cur_addr: String,
+    pub relay: String,
+    pub last_seen: String,
     pub tags: Option<Vec<String>>,
 }
 
@@ -58,12 +62,70 @@ pub struct Identity {
     pub own: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkMode {
+    Offline,
+    Direct,
+    Relay,
+    Idle,
+}
+
+impl LinkMode {
+    pub fn label(self, relay: Option<&str>) -> String {
+        match self {
+            Self::Offline => "离线".into(),
+            Self::Direct => "直连 (P2P)".into(),
+            Self::Relay => match relay {
+                Some(code) if !code.is_empty() => format!("中继 (DERP: {code})"),
+                _ => "中继 (DERP)".into(),
+            },
+            Self::Idle => "空闲 / 待建连".into(),
+        }
+    }
+}
+
+fn classify_link(
+    online: bool,
+    active: bool,
+    cur_addr: &str,
+    relay: &str,
+) -> (LinkMode, Option<String>) {
+    if !online {
+        return (LinkMode::Offline, None);
+    }
+    if !active {
+        return (LinkMode::Idle, None);
+    }
+    if !cur_addr.trim().is_empty() {
+        return (LinkMode::Direct, None);
+    }
+    let code = relay.trim();
+    if !code.is_empty() {
+        return (LinkMode::Relay, Some(code.to_ascii_uppercase()));
+    }
+    (LinkMode::Idle, None)
+}
+
+fn clean_last_seen(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("0001-01-01") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Device {
     pub identity: Identity,
     pub name: String,
+    pub dns_name: Option<String>,
     pub os: String,
     pub online: bool,
+    pub link_mode: LinkMode,
+    pub relay: Option<String>,
+    pub last_seen: Option<String>,
     pub check: Check,
 }
 
@@ -260,18 +322,19 @@ pub fn parse_status(bytes: &[u8]) -> Result<Snapshot, String> {
             } else {
                 CheckState::Waiting
             };
-            let name = if !p.dns_name.is_empty() {
-                p.dns_name
-                    .trim_end_matches('.')
-                    .split('.')
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
+            let dns_name = {
+                let trimmed = p.dns_name.trim().trim_end_matches('.');
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            let name = if let Some(dns) = &dns_name {
+                dns.split('.').next().unwrap_or("").to_string()
             } else if !p.host_name.is_empty() {
                 p.host_name
             } else {
                 "未命名设备".into()
             };
+            let (link_mode, relay) = classify_link(p.online, p.active, &p.cur_addr, &p.relay);
+            let last_seen = clean_last_seen(&p.last_seen);
             Device {
                 identity: Identity {
                     network: network.clone(),
@@ -284,8 +347,12 @@ pub fn parse_status(bytes: &[u8]) -> Result<Snapshot, String> {
                     own,
                 },
                 name,
+                dns_name,
                 os: p.os,
                 online: p.online,
+                link_mode,
+                relay,
+                last_seen,
                 check: Check::state(state),
             }
         })

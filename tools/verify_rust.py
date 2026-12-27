@@ -45,9 +45,9 @@ def build(label, target, args):
 
 fixture = build("rust-fixture-build", "fixture-client",
                 ["build", "--release", "--locked", "--bin", "fixture-client"])
-environment["TAILDESK_TEST_FIXTURE"] = str(fixture)
-environment["TAILDESK_TEST_SHA256"] = hashlib.sha256(fixture.read_bytes()).hexdigest()
-executable = build("rust-test-build", "taildesk_tauri",
+environment["TAILPROBE_TEST_FIXTURE"] = str(fixture)
+environment["TAILPROBE_TEST_SHA256"] = hashlib.sha256(fixture.read_bytes()).hexdigest()
+executable = build("rust-test-build", "tailprobe_tauri",
                    ["test", "--lib", "--release", "--locked", "--no-run"])
 timer_test = "tests::default_scheduler_runs_two_thirty_second_intervals"
 timer = "--timer" in sys.argv

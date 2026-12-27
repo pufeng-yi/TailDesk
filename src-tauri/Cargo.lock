@@ -3254,8 +3254,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "taildesk-tauri"
-version = "2.0.0"
+name = "tailprobe-tauri"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",

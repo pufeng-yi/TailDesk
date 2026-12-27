@@ -1,11 +1,11 @@
 # 第三方组件与源码获取
 
-TailDesk 2.0.0 的项目代码采用 [MIT 许可证](../LICENSE)。第三方组件保留各自的版权与许可，见 [第三方许可清单](../THIRD-PARTY-LICENSES.txt)。该清单覆盖锁文件中的依赖，也包括构建、测试和其他目标平台所需的组件。
+TailProbe 2.1.0 的项目代码采用 [MIT 许可证](../LICENSE)。第三方组件保留各自的版权与许可，见 [第三方许可清单](../THIRD-PARTY-LICENSES.txt)。该清单覆盖锁文件中的依赖，也包括构建、测试和其他目标平台所需的组件。
 
 ## 对应版本
 
-- Rust 包的版本与校验值见 [Cargo.lock](https://github.com/pufeng-yi/TailDesk/blob/v2.0.0/src-tauri/Cargo.lock)。可在源码的 `src-tauri` 目录运行 `cargo fetch --locked` 获取依赖。
-- JavaScript 包的下载地址与完整性字段见 [package-lock.json](https://github.com/pufeng-yi/TailDesk/blob/v2.0.0/package-lock.json)。在源码根目录运行 `npm ci --ignore-scripts --no-audit --no-fund` 即可还原。
+- Rust 包的版本与校验值见 [Cargo.lock](https://github.com/pufeng-yi/TailProbe/blob/v2.1.0/src-tauri/Cargo.lock)。可在源码的 `src-tauri` 目录运行 `cargo fetch --locked` 获取依赖。
+- JavaScript 包的下载地址与完整性字段见 [package-lock.json](https://github.com/pufeng-yi/TailProbe/blob/v2.1.0/package-lock.json)。在源码根目录运行 `npm ci --ignore-scripts --no-audit --no-fund` 即可还原。
 - 前端使用 React、Radix UI、Lucide、Tailwind CSS，组件组织参考 [shadcn/ui](https://github.com/shadcn-ui/ui)。桌面端使用 Tauri 2。Tailscale、RustDesk 和 WebView2 由用户单独安装，便携包中不含这些客户端或运行时。
 
 ## MPL 2.0 组件

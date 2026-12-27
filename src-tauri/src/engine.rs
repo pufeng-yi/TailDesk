@@ -151,6 +151,11 @@ enum Action {
         manual: bool,
     },
     Refresh,
+    ProbeDevice {
+        key: String,
+        identity: Identity,
+        epoch: u64,
+    },
     Connect {
         identity: Identity,
         epoch: u64,
@@ -288,19 +293,31 @@ impl Backend {
         revision: u64,
     ) -> Result<ViewState, String> {
         value.validate()?;
+        let port_changed;
         {
             let mut s = self.inner.state.lock().unwrap();
             check_revision(&s, revision)?;
-            if !s
+            let device_identity = s
                 .snapshot
                 .as_ref()
-                .is_some_and(|v| v.devices.iter().any(|d| device_key(&d.identity) == key))
-            {
-                return Err("设备不在当前网络中，请刷新后编辑。".into());
-            }
+                .and_then(|v| v.devices.iter().find(|d| device_key(&d.identity) == key))
+                .map(|d| d.identity.clone())
+                .ok_or_else(|| "设备不在当前网络中，请刷新后编辑。".to_string())?;
+            let old_port = s.config.devices.get(&key).and_then(|p| p.port);
+            port_changed = old_port != value.port;
             let mut c = s.config.clone();
             c.devices.insert(key, value);
             self.commit(&mut s, c)?;
+            if port_changed {
+                if !device_identity.own {
+                    s.consent.remove(&network::consent_key(&device_identity));
+                }
+                self.inner.invalidate();
+                mark_stale(&mut s);
+            }
+        }
+        if port_changed {
+            let _ = self.queue_refresh(false);
         }
         self.inner.changed();
         Ok(self.view())
@@ -369,6 +386,78 @@ impl Backend {
         }
         self.queue_refresh(false)?;
         Ok(self.view())
+    }
+    pub fn probe_device(&self, key: &str, seen: &str) -> Result<(), String> {
+        if self.inner.stop.load(Ordering::SeqCst) || self.inner.exit_pending.load(Ordering::SeqCst)
+        {
+            return Err("程序正在退出。".into());
+        }
+        let (identity, epoch) = {
+            let mut s = self.inner.state.lock().unwrap();
+            if self.inner.stop.load(Ordering::SeqCst)
+                || self.inner.exit_pending.load(Ordering::SeqCst)
+            {
+                return Err("程序正在退出。".into());
+            }
+            if s.busy || s.connect_pending {
+                return Err("正在更新或连接，请稍候。".into());
+            }
+            let consent = s.consent.clone();
+            let hidden = s.config.devices.get(key).is_some_and(|d| d.hidden);
+            if hidden {
+                return Err("此设备已隐藏，请先在设置中恢复。".into());
+            }
+            let snapshot = s
+                .snapshot
+                .as_mut()
+                .ok_or("设备列表尚未就绪，请先刷新。")?;
+            let d = snapshot
+                .devices
+                .iter_mut()
+                .find(|d| device_key(&d.identity) == key)
+                .ok_or("目标设备已消失，请刷新。")?;
+            if identity_token(&d.identity) != seen {
+                return Err("所见设备身份或地址已变化，请刷新后重试。".into());
+            }
+            if !d.online || d.identity.ip.is_none() || !network::allowed(d, &consent) {
+                return Err("目标离线、地址无效或尚未单独授权检测。".into());
+            }
+            let identity = d.identity.clone();
+            d.check = Check::state(CheckState::Checking);
+            s.busy = true;
+            s.error = false;
+            (identity, self.inner.epoch.load(Ordering::SeqCst))
+        };
+        if self
+            .tx
+            .try_send(Action::ProbeDevice {
+                key: key.to_string(),
+                identity,
+                epoch,
+            })
+            .is_err()
+        {
+            let mut s = self.inner.state.lock().unwrap();
+            s.busy = false;
+            if let Some(snapshot) = &mut s.snapshot {
+                for d in &mut snapshot.devices {
+                    if device_key(&d.identity) == key {
+                        d.check = Check::state(CheckState::Stale);
+                    }
+                }
+            }
+            return Err("单设备检测请求未入队，请重试。".into());
+        }
+        self.inner.changed();
+        Ok(())
+    }
+    pub fn report_notice(&self, notice: String, error: bool) {
+        {
+            let mut s = self.inner.state.lock().unwrap();
+            s.notice = notice;
+            s.error = error;
+        }
+        self.inner.changed();
     }
     pub fn connect(&self, key: &str, seen: &str, mode: ConnectionMode) -> Result<(), String> {
         if self.inner.stop.load(Ordering::SeqCst) || self.inner.exit_pending.load(Ordering::SeqCst)
@@ -699,6 +788,28 @@ fn actor_loop(inner: Arc<Inner>, rx: Receiver<Action>) {
                 finish(&inner, result);
                 due = next_due(&inner);
             }
+            Action::ProbeDevice {
+                key,
+                identity,
+                epoch,
+            } => {
+                let result = probe_device_inner(&inner, &key, &identity, epoch);
+                let mut s = inner.state.lock().unwrap();
+                s.busy = false;
+                if let Err(error) = result {
+                    s.notice = error;
+                    s.error = true;
+                    if let Some(snapshot) = &mut s.snapshot {
+                        for d in &mut snapshot.devices {
+                            if device_key(&d.identity) == key {
+                                d.check = Check::state(CheckState::Stale);
+                            }
+                        }
+                    }
+                }
+                drop(s);
+                inner.changed();
+            }
             Action::Connect {
                 identity,
                 epoch,
@@ -831,7 +942,7 @@ fn refresh_inner(inner: &Inner, manual: bool) -> Result<(), String> {
         thread::scope(|scope| {
             for device in batch {
                 let checks = &checks;
-                let policy = &config.preferences.policy;
+                let policy = config.effective_policy(&device_key(&device.identity));
                 let cancel = &cancel;
                 scope.spawn(move || {
                     if ensure_round(inner, epoch, cancel).is_err() {
@@ -839,7 +950,7 @@ fn refresh_inner(inner: &Inner, manual: bool) -> Result<(), String> {
                     }
                     let check = inner
                         .services
-                        .probe(device.identity.ip.unwrap(), policy, cancel);
+                        .probe(device.identity.ip.unwrap(), &policy, cancel);
                     checks
                         .lock()
                         .unwrap()
@@ -910,6 +1021,66 @@ fn refresh_inner(inner: &Inner, manual: bool) -> Result<(), String> {
     s.error = false;
     Ok(())
 }
+fn probe_device_inner(
+    inner: &Inner,
+    key: &str,
+    identity: &Identity,
+    epoch: u64,
+) -> Result<(), String> {
+    let (config, consent, cancel) = {
+        let s = inner.state.lock().unwrap();
+        (
+            s.config.clone(),
+            s.consent.clone(),
+            inner.cancel.lock().unwrap().clone(),
+        )
+    };
+    ensure_round(inner, epoch, &cancel)?;
+    config.validate()?;
+    let snapshot = inner.services.status(&config.clients, &cancel)?;
+    ensure_round(inner, epoch, &cancel)?;
+    if snapshot.network != identity.network {
+        clear_consent(inner);
+        return Err("检测期间网络或账户已变化，已清除本次共享许可，请刷新。".into());
+    }
+    let device = network::confirm(&snapshot, identity, &consent)?;
+    let ip = device.identity.ip.unwrap();
+    let policy = config.effective_policy(key);
+    ensure_round(inner, epoch, &cancel)?;
+    let check = inner.services.probe(ip, &policy, &cancel);
+    ensure_round(inner, epoch, &cancel)?;
+    let latest = inner.services.status(&config.clients, &cancel)?;
+    ensure_round(inner, epoch, &cancel)?;
+    if latest.network != identity.network {
+        clear_consent(inner);
+        return Err("检测期间网络或账户已变化，旧结果已丢弃，请刷新。".into());
+    }
+    let confirmed = network::confirm(&latest, identity, &consent)?;
+    let mut s = inner.state.lock().unwrap();
+    ensure_epoch(inner, epoch)?;
+    if s.config.devices.get(key).is_some_and(|p| p.hidden) {
+        return Err("目标已被隐藏，单设备检测结果已丢弃。".into());
+    }
+    if let Some(current) = &mut s.snapshot
+        && let Some(target) = current
+            .devices
+            .iter_mut()
+            .find(|d| device_key(&d.identity) == key)
+    {
+        target.name = confirmed.name.clone();
+        target.dns_name = confirmed.dns_name.clone();
+        target.os = confirmed.os.clone();
+        target.online = confirmed.online;
+        target.link_mode = confirmed.link_mode;
+        target.relay = confirmed.relay.clone();
+        target.last_seen = confirmed.last_seen.clone();
+        target.check = check;
+    }
+    s.checked_epoch = epoch;
+    s.last_update = Some(now_ms());
+    s.error = false;
+    Ok(())
+}
 fn connect_inner(
     inner: &Inner,
     identity: &Identity,
@@ -945,7 +1116,8 @@ fn connect_inner(
     }
     let device = network::confirm(&snapshot, identity, &consent)?;
     let ip = device.identity.ip.unwrap();
-    let policy = &config.preferences.policy;
+    let key = device_key(identity);
+    let policy = config.effective_policy(&key);
     let use_cache = !policy.recheck_before_connect
         && cached.as_ref().is_some_and(|c| {
             c.state == CheckState::Reachable
@@ -953,7 +1125,7 @@ fn connect_inner(
         });
     if !use_cache {
         ensure_round(inner, epoch, &cancel)?;
-        let check = inner.services.probe(ip, policy, &cancel);
+        let check = inner.services.probe(ip, &policy, &cancel);
         ensure_round(inner, epoch, &cancel)?;
         if check.state != CheckState::Reachable {
             return Err(format!(
@@ -977,14 +1149,17 @@ fn connect_inner(
     if current
         .config
         .devices
-        .get(&device_key(identity))
+        .get(&key)
         .is_some_and(|p| p.hidden)
     {
         return Err("目标已被隐藏，已阻止连接。".into());
     }
+    if current.config.effective_port(&key) != policy.port {
+        return Err("目标端口配置已变化，已阻止连接，请重试。".into());
+    }
     inner
         .services
-        .launch(&config.clients, ip, policy, mode, &cancel)
+        .launch(&config.clients, ip, &policy, mode, &cancel)
 }
 fn ensure_epoch(inner: &Inner, epoch: u64) -> Result<(), String> {
     if inner.stop.load(Ordering::SeqCst)

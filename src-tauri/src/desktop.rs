@@ -2,12 +2,14 @@ use crate::{
     clients,
     engine::{Backend, RealServices},
     model::*,
+    network::CheckState,
     storage::{Store, legacy_candidate},
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -17,6 +19,115 @@ type Shared = Arc<Backend>;
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EXIT_STARTED: AtomicBool = AtomicBool::new(false);
 static EXIT_GENERATION: AtomicU64 = AtomicU64::new(0);
+pub const MAX_TRAY_QUICK_DEVICES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayQuickItem {
+    pub id: String,
+    pub key: String,
+    pub identity_token: String,
+    pub label: String,
+    pub enabled: bool,
+}
+
+fn short_state(state: &CheckState) -> &'static str {
+    match state {
+        CheckState::Reachable => "可达",
+        CheckState::Checking => "检测中",
+        CheckState::Waiting => "待检",
+        CheckState::Timeout => "超时",
+        CheckState::Refused => "拒绝",
+        CheckState::Failed => "异常",
+        CheckState::Stale => "待刷新",
+        CheckState::Unselected => "待授权",
+        CheckState::Invalid => "无地址",
+        CheckState::Offline => "离线",
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub fn tray_quick_items(view: &ViewState) -> Vec<TrayQuickItem> {
+    let default_port = view.preferences.policy.port;
+    let mut candidates: Vec<&DeviceView> = view
+        .devices
+        .iter()
+        .filter(|d| !d.preference.hidden && d.online && (d.preference.pinned || d.preference.favorite))
+        .collect();
+    fn display(d: &DeviceView) -> &str {
+        let alias = d.preference.alias.trim();
+        if alias.is_empty() {
+            d.name.as_str()
+        } else {
+            alias
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.preference
+            .pinned
+            .cmp(&a.preference.pinned)
+            .then(b.preference.favorite.cmp(&a.preference.favorite))
+            .then(display(a).to_lowercase().cmp(&display(b).to_lowercase()))
+    });
+    candidates
+        .into_iter()
+        .take(MAX_TRAY_QUICK_DEVICES)
+        .map(|d| {
+            let name = truncate_chars(display(d), 26);
+            let status = short_state(&d.state);
+            let port_tag = if d.effective_port != default_port {
+                format!(" · :{}", d.effective_port)
+            } else {
+                String::new()
+            };
+            TrayQuickItem {
+                id: format!("quick:{}", d.key),
+                key: d.key.clone(),
+                identity_token: d.identity_token.clone(),
+                label: format!("{name} · {status}{port_tag}"),
+                enabled: d.ip.is_some() && d.authorized,
+            }
+        })
+        .collect()
+}
+
+fn build_tray_menu(
+    app: &AppHandle,
+    items: &[TrayQuickItem],
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new(app)?;
+    if items.is_empty() {
+        let empty = MenuItem::with_id(
+            app,
+            "quick_empty",
+            "暂无置顶/收藏的在线设备",
+            false,
+            None::<&str>,
+        )?;
+        menu.append(&empty)?;
+    } else {
+        for item in items {
+            let entry = MenuItem::with_id(app, &item.id, &item.label, item.enabled, None::<&str>)?;
+            menu.append(&entry)?;
+        }
+    }
+    let sep_top = PredefinedMenuItem::separator(app)?;
+    let open = MenuItem::with_id(app, "open", "打开 TailProbe", true, None::<&str>)?;
+    let refresh = MenuItem::with_id(app, "refresh", "立即刷新与预检", true, None::<&str>)?;
+    let sep_bottom = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "退出 TailProbe", true, None::<&str>)?;
+    menu.append_items(&[&sep_top, &open, &refresh, &sep_bottom, &quit])?;
+    Ok(menu)
+}
 
 async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -64,6 +175,14 @@ async fn authorize_device(
 #[tauri::command]
 fn refresh(backend: State<'_, Shared>) -> Result<(), String> {
     backend.refresh()
+}
+#[tauri::command]
+fn probe_device(
+    backend: State<'_, Shared>,
+    key: String,
+    identity_token: String,
+) -> Result<(), String> {
+    backend.probe_device(&key, &identity_token)
 }
 #[tauri::command]
 fn connect_device(
@@ -177,7 +296,7 @@ impl Instance {
             System::Threading::CreateMutexW,
         };
         let hash = Sha256::digest(clients::home().to_string_lossy().as_bytes());
-        let name: Vec<u16> = format!("Local\\TailDeskTauri2-{:x}", hash)
+        let name: Vec<u16> = format!("Local\\TailProbeTauri2-{:x}", hash)
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -280,7 +399,7 @@ pub fn run() {
     };
     if tauri::webview_version().is_err() {
         let _ = std::fs::write(
-            clients::home().join("TailDesk-startup-error.txt"),
+            clients::home().join("TailProbe-startup-error.txt"),
             "缺少可用的 WebView2 Runtime。程序未创建窗口，也不会自动下载或安装运行时。\n",
         );
         return;
@@ -304,6 +423,7 @@ pub fn run() {
             save_device,
             authorize_device,
             refresh,
+            probe_device,
             connect_device,
             discover_clients,
             trust_client,
@@ -328,27 +448,50 @@ pub fn run() {
                     visible,
                 ));
                 app.manage(backend.clone());
-                use tauri::{
-                    menu::{Menu, MenuItem, PredefinedMenuItem},
-                    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-                };
-                let open = MenuItem::with_id(app, "open", "打开 TailDesk", true, None::<&str>)?;
-                let refresh =
-                    MenuItem::with_id(app, "refresh", "立即刷新与预检", true, None::<&str>)?;
-                let separator = PredefinedMenuItem::separator(app)?;
-                let quit = MenuItem::with_id(app, "quit", "退出 TailDesk", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&open, &refresh, &separator, &quit])?;
-                TrayIconBuilder::with_id("taildesk")
+                use tauri::tray::{MouseButton, TrayIconBuilder, TrayIconEvent};
+                let initial_items = tray_quick_items(&backend.view());
+                let tray_targets: Arc<Mutex<BTreeMap<String, (String, String)>>> =
+                    Arc::new(Mutex::new(
+                        initial_items
+                            .iter()
+                            .map(|item| {
+                                (
+                                    item.id.clone(),
+                                    (item.key.clone(), item.identity_token.clone()),
+                                )
+                            })
+                            .collect(),
+                    ));
+                let last_sig: Arc<Mutex<Vec<(String, String, bool)>>> = Arc::new(Mutex::new(
+                    initial_items
+                        .iter()
+                        .map(|i| (i.id.clone(), i.label.clone(), i.enabled))
+                        .collect(),
+                ));
+                let menu = build_tray_menu(app.handle(), &initial_items)?;
+                let event_targets = tray_targets.clone();
+                TrayIconBuilder::with_id("tailprobe")
                     .icon(icon(false))
-                    .tooltip("TailDesk · 静默预检")
+                    .tooltip("TailProbe · 静默预检")
                     .menu(&menu)
                     .show_menu_on_left_click(false)
-                    .on_menu_event(|app, event| match event.id.as_ref() {
+                    .on_menu_event(move |app, event| match event.id.as_ref() {
                         "open" => open_main(app),
                         "refresh" => {
                             let _ = app.state::<Shared>().refresh();
                         }
                         "quit" => request_exit(app),
+                        id if id.starts_with("quick:") => {
+                            let target = event_targets.lock().unwrap().get(id).cloned();
+                            if let Some((key, token)) = target {
+                                let backend = app.state::<Shared>();
+                                if let Err(error) =
+                                    backend.connect(&key, &token, ConnectionMode::Remote)
+                                {
+                                    backend.report_notice(error, true);
+                                }
+                            }
+                        }
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
@@ -368,17 +511,47 @@ pub fn run() {
                 backend.set_callback(Arc::new(move || {
                     let _ = handle.emit("state-changed", ());
                     if let Some(b) = weak.upgrade() {
-                        let count = b.view().notifications.len();
+                        let view = b.view();
+                        let count = view.notifications.len();
+                        let items = tray_quick_items(&view);
+                        {
+                            let mut map = tray_targets.lock().unwrap();
+                            map.clear();
+                            for item in &items {
+                                map.insert(
+                                    item.id.clone(),
+                                    (item.key.clone(), item.identity_token.clone()),
+                                );
+                            }
+                        }
+                        let sig: Vec<(String, String, bool)> = items
+                            .iter()
+                            .map(|i| (i.id.clone(), i.label.clone(), i.enabled))
+                            .collect();
+                        let menu_changed = {
+                            let mut prev = last_sig.lock().unwrap();
+                            if *prev != sig {
+                                *prev = sig;
+                                true
+                            } else {
+                                false
+                            }
+                        };
                         let target = handle.clone();
                         let _ = handle.run_on_main_thread(move || {
                             if EXIT_STARTED.load(Ordering::SeqCst) {
                                 return;
                             }
-                            if let Some(tray) = target.tray_by_id("taildesk") {
+                            if let Some(tray) = target.tray_by_id("tailprobe") {
+                                if menu_changed
+                                    && let Ok(menu) = build_tray_menu(&target, &items)
+                                {
+                                    let _ = tray.set_menu(Some(menu));
+                                }
                                 let _ = tray.set_tooltip(Some(if count > 0 {
-                                    format!("TailDesk · {count} 条应用内提醒")
+                                    format!("TailProbe · {count} 条应用内提醒")
                                 } else {
-                                    "TailDesk · 静默预检".into()
+                                    "TailProbe · 静默预检".into()
                                 }));
                                 let _ = tray.set_icon(Some(icon(count > 0)));
                             }
@@ -393,7 +566,7 @@ pub fn run() {
             })();
             if let Err(error) = setup_result {
                 let _ = std::fs::write(
-                    clients::home().join("TailDesk-startup-error.txt"),
+                    clients::home().join("TailProbe-startup-error.txt"),
                     format!("程序初始化失败：{error}\n未自动安装组件或修改系统设置。"),
                 );
                 if app.try_state::<Shared>().is_some() {
@@ -432,7 +605,7 @@ pub fn run() {
         }),
         Err(error) => {
             let _ = std::fs::write(
-                clients::home().join("TailDesk-startup-error.txt"),
+                clients::home().join("TailProbe-startup-error.txt"),
                 format!("程序未能初始化：{error}\n未自动安装组件或修改系统设置。"),
             );
         }
